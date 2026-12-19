@@ -2,6 +2,7 @@
 
 import sys
 import zipfile
+from importlib.metadata import distribution
 from pathlib import Path
 
 
@@ -24,16 +25,28 @@ SOURCE_FILES = (
 )
 
 
-def _write_archive(path, files, *, prefix=""):
+def _runtime_files():
+    files = {"alexa_bridge/" + name: ROOT / name for name in RUNTIME_FILES}
+    client = distribution("websocket-client")
+    for path in client.files:
+        if path.parent == Path("websocket") and path.suffix == ".py":
+            files[str(path)] = path.locate()
+        elif path.parts[1:] == ("licenses", "LICENSE"):
+            files["websocket/LICENSE"] = path.locate()
+    if "websocket/__init__.py" not in files or "websocket/LICENSE" not in files:
+        raise FileNotFoundError("Install websocket-client from requirements-dev.txt")
+    return files
+
+
+def _write_archive(path, files):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for filename in sorted(files):
-            archive_name = prefix + filename
+        for archive_name, source in sorted(files.items()):
             info = zipfile.ZipInfo(archive_name, (1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
             archive.writestr(
                 info,
-                (ROOT / filename).read_bytes(),
+                source.read_bytes(),
                 compress_type=zipfile.ZIP_DEFLATED,
                 compresslevel=9,
             )
@@ -41,12 +54,12 @@ def _write_archive(path, files, *, prefix=""):
 
 def build(runtime_only=False):
     DIST.mkdir(exist_ok=True)
-    _write_archive(DIST / "halexia.zip", RUNTIME_FILES, prefix="alexa_bridge/")
+    _write_archive(DIST / "halexia.zip", _runtime_files())
     if not runtime_only:
         missing = [name for name in SOURCE_FILES if not (ROOT / name).is_file()]
         if missing:
             raise FileNotFoundError("Source archive requires: " + ", ".join(missing))
-        _write_archive(DIST / "halexia-source.zip", SOURCE_FILES)
+        _write_archive(DIST / "halexia-source.zip", {name: ROOT / name for name in SOURCE_FILES})
 
 
 if __name__ == "__main__":

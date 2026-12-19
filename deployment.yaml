@@ -10,9 +10,6 @@ Parameters:
   BaseUrl:
     Type: String
     AllowedPattern: 'https://[^/?#@]+/?'
-  AgentId:
-    Type: String
-    MinLength: 1
   SkillId:
     Type: String
     AllowedPattern: 'amzn1.ask.skill.[a-zA-Z0-9-]+'
@@ -84,7 +81,6 @@ Resources:
       Environment:
         Variables:
           BASE_URL: !Ref BaseUrl
-          AGENT_ID: !Ref AgentId
           JOBS_TABLE: !Ref Jobs
       LoggingConfig:
         LogFormat: JSON
@@ -144,7 +140,6 @@ Resources:
       Environment:
         Variables:
           BASE_URL: !Ref BaseUrl
-          AGENT_ID: !Ref AgentId
           JOBS_TABLE: !Ref Jobs
           WORKER_FUNCTION_ARN: !GetAtt Worker.Arn
           RESPONSE_BUDGET_SECONDS: '5'

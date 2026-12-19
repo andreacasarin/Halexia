@@ -10,16 +10,17 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
-from urllib.error import HTTPError, URLError
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import boto3
 from moto import mock_aws
+import websocket
 import lambda_function as bridge
 
 
 ENV = {
-    "BASE_URL": "https://ha.example", "AGENT_ID": "conversation.test_agent",
+    "BASE_URL": "https://ha.example",
     "JOBS_TABLE": "jobs", "WORKER_FUNCTION_ARN": "worker", "SKILL_ID": "skill-1",
     "RESPONSE_BUDGET_SECONDS": "5", "DEBUG": "1", "AWS_DEFAULT_REGION": "eu-west-1",
 }
@@ -194,7 +195,7 @@ class AsyncTests(unittest.TestCase):
         self.assertIn("The answer isn't ready yet", speech(reply))
         self.assertIn("ask me again", reply["response"]["reprompt"]["outputSpeech"]["text"])
         self.finish()
-        self.assertEqual(self.ask.call_args.args[1], "en-GB")
+        self.ask.assert_called_once()
         self.invoke.assert_called_once()
 
     def test_status_budget_exhaustion_returns_pending_speech_and_reprompt(self):
@@ -283,7 +284,7 @@ class AsyncTests(unittest.TestCase):
         bridge.lambda_handler(launch, None)
         self.handle(request_id="next", new=True)
         self.finish()
-        self.assertEqual(self.ask.call_args.args[2], "conversation-2")
+        self.assertEqual(self.ask.call_args.args[1], "conversation-2")
         self.assertNotIn("conversation_id", self.queue[-1])
 
     def test_user_skill_and_credential_isolation_even_with_forged_session_attributes(self):
@@ -305,7 +306,7 @@ class AsyncTests(unittest.TestCase):
         self.assertIn("scaduta", speech(self.handle(name="AnswerStatusIntent", request_id="status")))
         self.assertTrue(self.current())  # Moto has not deleted the expired item.
         self.handle(request_id="fresh")
-        self.assertIsNone(self.ask.call_args.args[2])
+        self.assertIsNone(self.ask.call_args.args[1])
 
     def test_worker_error_and_http_authorization_are_explicit_and_not_retried(self):
         for error, card, expected in ((TimeoutError(), False, "Non posso confermare"),
@@ -379,7 +380,7 @@ class AsyncTests(unittest.TestCase):
         self.handle(request_id="failed")
         self.ask.side_effect = None
         self.handle(request_id="next")
-        self.assertEqual(self.ask.call_args.args[2], "conversation-2")
+        self.assertEqual(self.ask.call_args.args[1], "conversation-2")
 
     def test_oversized_answer_becomes_explicit_failure(self):
         self.immediate = True
@@ -389,7 +390,7 @@ class AsyncTests(unittest.TestCase):
         self.assertIn("non è riuscita", speech(self.handle()))
         self.assertEqual(self.current()["status"], "FAILED")
         self.handle(request_id="next")
-        self.assertEqual(self.ask.call_args.args[2], "conversation-2")
+        self.assertEqual(self.ask.call_args.args[1], "conversation-2")
 
     def test_ha_spoken_error_is_failed_and_allows_an_explicit_new_question(self):
         self.immediate = True
@@ -401,7 +402,7 @@ class AsyncTests(unittest.TestCase):
         self.assertEqual(self.current()["status"], "FAILED")
         self.handle(request_id="next")
         self.assertEqual(self.invoke.call_count, 2)
-        self.assertEqual(self.ask.call_args.args[2], "conversation-2")
+        self.assertEqual(self.ask.call_args.args[1], "conversation-2")
 
     def test_ambiguous_dispatch_failure_is_not_retried(self):
         self.invoke.side_effect = TimeoutError("private-token")
@@ -416,7 +417,7 @@ class AsyncTests(unittest.TestCase):
         for token in (None, "", "bad token", "bad\nheader", 23):
             reply = self.handle(token=token)
             self.assertEqual(reply["response"]["card"], {"type": "LinkAccount"})
-        for key in ("BASE_URL", "AGENT_ID", "JOBS_TABLE", "WORKER_FUNCTION_ARN", "SKILL_ID"):
+        for key in ("BASE_URL", "JOBS_TABLE", "WORKER_FUNCTION_ARN", "SKILL_ID"):
             with patch.dict(os.environ, {key: ""}):
                 self.assertIn("non è riuscita", speech(self.handle()))
         missing = event()
@@ -472,6 +473,61 @@ class AsyncTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_preferred_uses_current_assist_pipeline_for_each_text_question(self):
+        context = SimpleNamespace(get_remaining_time_in_millis=lambda: 4000)
+        with patch.dict(os.environ, ENV), patch("websocket.WebSocket") as client:
+            for previous in (None, "conversation-2"):
+                ws = client.return_value = Mock()
+                ws.recv.side_effect = map(json.dumps, [
+                    {"type": "auth_required"}, {"type": "auth_ok"},
+                    {"type": "result", "id": 1, "success": True},
+                    {"type": "event", "id": 1, "event": {"type": "run-start"}},
+                    {"type": "event", "id": 1, "event": {"type": "intent-progress"}},
+                    {"type": "event", "id": 1, "event": {"type": "intent-end", "data": {"intent_output": ANSWER}}},
+                ])
+                status, reply = bridge._infer("domanda", "it-IT", previous, context, "linked-token")
+                self.assertEqual(status, "DONE")
+                self.assertEqual(speech(reply), "In studio ci sono 22 gradi.")
+                self.assertEqual(reply["sessionAttributes"], {"conversation_id": "conversation-2"})
+                self.assertEqual(ws.connect.call_args.args, ("wss://ha.example/api/websocket",))
+                self.assertEqual(ws.connect.call_args.kwargs["redirect_limit"], 0)
+                self.assertLessEqual(ws.connect.call_args.kwargs["timeout"], 3)
+                auth, command = [json.loads(call.args[0]) for call in ws.send.call_args_list]
+                self.assertEqual(auth, {"type": "auth", "access_token": "linked-token"})
+                self.assertLessEqual(command.pop("timeout"), 3)
+                expected = {"type": "assist_pipeline/run", "id": 1, "start_stage": "intent",
+                            "end_stage": "intent", "input": {"text": "domanda"}}
+                if previous:
+                    expected["conversation_id"] = previous
+                self.assertEqual(command, expected)
+                ws.close.assert_called_once()
+            self.assertEqual(client.call_count, 2)
+
+    def test_preferred_failures_never_replay_or_log_private_data(self):
+        for failure, expected in (
+            ({"type": "auth_invalid", "message": "secret"}, "link"),
+            ({"type": "result", "id": 1, "success": False, "error": {"code": "unauthorized"}}, "permission"),
+            ({"type": "event", "id": 1, "event": {"type": "error", "data": {"message": "secret"}}}, "error"),
+            ({"type": "event", "id": 1, "event": {"type": "run-end"}}, "error"),
+            (websocket.WebSocketTimeoutException("secret"), "error"),
+        ):
+            with self.subTest(failure=failure), patch.dict(os.environ, ENV), \
+                    patch("websocket.WebSocket") as client, patch.object(bridge, "_post_smart_home") as post, \
+                    self.assertLogs(bridge.LOGGER, level="WARNING") as logs:
+                ws = client.return_value
+                frames = ['{"type":"auth_required"}']
+                if expected != "link":
+                    frames.append('{"type":"auth_ok"}')
+                ws.recv.side_effect = frames + [json.dumps(failure) if isinstance(failure, dict) else failure]
+                status, reply = bridge._infer("secret question", "en-GB", None, None, "secret-token")
+                self.assertEqual(status, "FAILED")
+                self.assertEqual(speech(reply), bridge.MESSAGES["en"][expected])
+                self.assertNotIn("secret", "\n".join(logs.output))
+                self.assertEqual(ws.send.call_count, 1 if expected == "link" else 2)
+                ws.close.assert_called_once()
+                ws.connect.assert_called_once()
+                post.assert_not_called()
+
     def test_missing_or_empty_returned_conversation_id_preserves_previous_context(self):
         for conversation_id in (None, "", "  "):
             with self.subTest(conversation_id=conversation_id):
@@ -491,41 +547,44 @@ class TransportTests(unittest.TestCase):
                     request["locale"] = locale
                 self.assertEqual(speech(bridge.lambda_handler({"request": request}, None)), expected)
 
-    def test_worker_payload_token_context_and_bounded_socket_timeout(self):
-        opener = MagicMock()
-        opener.open.return_value.__enter__.return_value.read.return_value = json.dumps(ANSWER).encode()
-        with patch.dict(os.environ, ENV), patch.object(bridge.urllib.request, "build_opener", return_value=opener):
-            status, reply = bridge._infer("  domanda  ", "it-IT", "previous", SimpleNamespace(get_remaining_time_in_millis=lambda: 120000), "linked-token")
-        request = opener.open.call_args.args[0]
-        self.assertEqual(json.loads(request.data), {"text": "  domanda  ", "language": "it-IT", "agent_id": ENV["AGENT_ID"], "conversation_id": "previous"})
-        self.assertEqual(request.get_header("Authorization"), "Bearer linked-token")
-        self.assertEqual(opener.open.call_args.kwargs["timeout"], 110)
-        self.assertEqual(status, "DONE")
-        self.assertEqual(reply["sessionAttributes"], {"conversation_id": "conversation-2"})
-
     def test_transport_errors_are_sanitized_explicit_and_never_retried(self):
-        failures = [HTTPError("https://secret", 500, "secret", {}, None), TimeoutError("secret"),
-                    URLError("secret"), ssl.SSLError("secret"), b'not json', b'\xff', b'[]',
-                    b'{"response":null}', b'{"response":{"speech":null}}', b'{"response":{"speech":{"plain":{"speech":""}}}}']
+        failures = [
+            websocket.WebSocketBadStatusException("secret", 500),
+            websocket.WebSocketConnectionClosedException("secret"), TimeoutError("secret"),
+            OSError("secret"), ssl.SSLError("secret"), b'not json', b'\xff', b'[]',
+        ]
         for failure in failures:
-            with self.subTest(failure=failure):
-                opener = MagicMock()
+            with self.subTest(failure=failure), patch.dict(os.environ, ENV), \
+                    patch("websocket.WebSocket") as client, self.assertLogs(bridge.LOGGER, level="WARNING") as logs:
+                ws = client.return_value
                 if isinstance(failure, bytes):
-                    opener.open.return_value.__enter__.return_value.read.return_value = failure
+                    ws.recv.return_value = failure
                 else:
-                    opener.open.side_effect = failure
-                with patch.dict(os.environ, ENV), patch.object(bridge.urllib.request, "build_opener", return_value=opener), self.assertLogs(bridge.LOGGER, level="WARNING") as logs:
-                    status, reply = bridge._infer("secret question", "it-IT", None, None, "secret-token")
+                    ws.connect.side_effect = failure
+                status, reply = bridge._infer("secret question", "it-IT", None, None, "secret-token")
                 self.assertEqual(status, "FAILED")
                 self.assertIn("Non posso confermare", speech(reply))
                 self.assertNotIn("secret", "\n".join(logs.output))
-                opener.open.assert_called_once()
+                ws.connect.assert_called_once()
+                ws.send.assert_not_called()
+
+    def test_unusable_speech_is_rejected(self):
+        for result in (None, {"response": None}, {"response": {"speech": None}},
+                       {"response": {"speech": {"plain": {"speech": ""}}}}):
+            with self.subTest(result=result), patch.object(bridge, "_ask_ha", return_value=result) as ask:
+                status, reply = bridge._infer("question", "it-IT", None, None, "token")
+                self.assertEqual(status, "FAILED")
+                self.assertIn("Non posso confermare", speech(reply))
+                ask.assert_called_once()
 
     def test_url_validation_and_redirect_refusal(self):
         for url in ("http://ha.example", "https://ha.example/path", "https://user:pass@ha.example", "https://ha.example?x=secret", "https://ha.example#x"):
             with self.subTest(url=url), patch.dict(os.environ, {"BASE_URL": url}), patch.object(bridge.urllib.request, "build_opener") as opener:
                 with self.assertRaises(ValueError):
-                    bridge._post_ha("/api/conversation/process", {}, None, "token")
+                    bridge._post_smart_home({}, None, "token")
+                with patch("websocket.WebSocket") as client, self.assertRaises(ValueError):
+                    bridge._ask_ha("question", None, None, "token")
+                client.assert_not_called()
                 opener.assert_not_called()
         self.assertIsNone(bridge._NoRedirect().redirect_request(None, None, 302, "", {}, "https://other"))
 

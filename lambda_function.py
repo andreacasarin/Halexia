@@ -93,33 +93,105 @@ def _log_custom_failure(category, status=None, config=None):
         LOGGER.warning("custom_failure category=%s", category)
 
 
-def _ha_url(path):
+def _ha_host():
     url = os.environ["BASE_URL"].rstrip("/")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or not parsed.netloc or parsed.path or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("BASE_URL must be a plain HTTPS base URL")
-    return url + path
+    return parsed.netloc
 
 
-def _post_ha(path, payload, context, access_token, timeout=6):
+def _bounded_timeout(context, timeout):
+    if context and hasattr(context, "get_remaining_time_in_millis"):
+        return min(timeout, max(0.1, context.get_remaining_time_in_millis() / 1000 - 1))
+    return timeout
+
+
+def _post_smart_home(payload, context, access_token):
     request = urllib.request.Request(
-        _ha_url(path),
+        "https://" + _ha_host() + "/api/alexa/smart_home",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Authorization": "Bearer " + access_token, "Content-Type": "application/json"},
         method="POST",
     )
-    if context and hasattr(context, "get_remaining_time_in_millis"):
-        timeout = min(timeout, max(0.1, context.get_remaining_time_in_millis() / 1000 - 1))
     opener = urllib.request.build_opener(_NoRedirect)
-    with opener.open(request, timeout=timeout) as response:
+    with opener.open(request, timeout=_bounded_timeout(context, 6)) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
-def _ask_ha(text, locale, conversation_id, context, access_token):
-    payload = {"text": text, "language": locale, "agent_id": os.environ["AGENT_ID"]}
-    if conversation_id:
-        payload["conversation_id"] = conversation_id
-    return _post_ha("/api/conversation/process", payload, context, access_token, timeout=110)
+def _pipeline_result(receive, command_id):
+    while True:
+        message = receive()
+        if message.get("id") != command_id:
+            continue
+        if message.get("type") == "result":
+            if message.get("success") is True:
+                continue  # The command was accepted. The answer arrives as an event.
+            error = message.get("error")
+            if isinstance(error, dict) and error.get("code") in ("unauthorized", "not_allowed"):
+                raise PermissionError
+            raise ConnectionError
+        event = message.get("event")
+        if message.get("type") != "event" or not isinstance(event, dict):
+            raise ConnectionError
+        if event.get("type") in ("error", "run-end"):
+            raise ConnectionError
+        if event.get("type") == "intent-end":
+            data = event.get("data")
+            return data.get("intent_output") if isinstance(data, dict) else None
+
+
+def _ask_ha(text, conversation_id, context, access_token):
+    # Only the worker needs the packaged WebSocket client.
+    import websocket
+
+    url = "wss://" + _ha_host() + "/api/websocket"
+    deadline = time.monotonic() + _bounded_timeout(context, 110)
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    def receive():
+        ws.settimeout(remaining())
+        message = json.loads(ws.recv())
+        if not isinstance(message, dict):
+            raise ConnectionError
+        return message
+
+    ws = websocket.WebSocket()
+    try:
+        ws.connect(url, timeout=remaining(), redirect_limit=0)
+        if receive().get("type") != "auth_required":
+            raise ConnectionError
+        ws.send(json.dumps({"type": "auth", "access_token": access_token}))
+        auth = receive().get("type")
+        if auth == "auth_invalid":
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+        if auth != "auth_ok":
+            raise ConnectionError
+
+        # Omitting pipeline asks Home Assistant to select its current preference.
+        command = {
+            "id": 1, "type": "assist_pipeline/run", "timeout": remaining(),
+            "start_stage": "intent", "end_stage": "intent", "input": {"text": text},
+        }
+        if conversation_id:
+            command["conversation_id"] = conversation_id
+        ws.send(json.dumps(command))
+        return _pipeline_result(receive, command["id"])
+    except websocket.WebSocketTimeoutException as error:
+        raise TimeoutError from error
+    except PermissionError as error:
+        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None) from error
+    except websocket.WebSocketBadStatusException as error:
+        raise urllib.error.HTTPError(url, error.status_code, "Handshake failed", {}, None) from error
+    except websocket.WebSocketException as error:
+        raise ConnectionError from error
+    finally:
+        ws.close(timeout=0.2)
 
 
 def _valid_bearer_token(scope):
@@ -195,7 +267,7 @@ def _handle_smart_home(event, context):
         error_type = "EXPIRED_AUTHORIZATION_CREDENTIAL" if token_error == "missing" else "INVALID_AUTHORIZATION_CREDENTIAL"
         return _smart_home_error(event, error_type, "The linked Home Assistant credential is unavailable or invalid.")
     try:
-        return _post_ha("/api/alexa/smart_home", event, context, token)
+        return _post_smart_home(event, context, token)
     except urllib.error.HTTPError as error:
         if error.code == 401:
             return _smart_home_error(event, "INVALID_AUTHORIZATION_CREDENTIAL", "The Home Assistant credential is invalid.")
@@ -213,7 +285,7 @@ def _handle_smart_home(event, context):
 def _infer(text, locale, previous_id, context, access_token):
     _, messages = _locale({"locale": locale})
     try:
-        result = _ask_ha(text, locale, previous_id, context, access_token)
+        result = _ask_ha(text, previous_id, context, access_token)
     except urllib.error.HTTPError as error:
         _log_custom_failure("http_error", status=error.code)
         if error.code == 401:
@@ -226,14 +298,6 @@ def _infer(text, locale, previous_id, context, access_token):
         return "FAILED", _response(messages["error"], conversation_id=previous_id)
     except ssl.SSLError:
         _log_custom_failure("tls_error")
-        return "FAILED", _response(messages["error"], conversation_id=previous_id)
-    except urllib.error.URLError as error:
-        if isinstance(error.reason, TimeoutError):
-            _log_custom_failure("timeout")
-        elif isinstance(error.reason, ssl.SSLError):
-            _log_custom_failure("tls_error")
-        else:
-            _log_custom_failure("connection_error")
         return "FAILED", _response(messages["error"], conversation_id=previous_id)
     except (json.JSONDecodeError, UnicodeDecodeError):
         _log_custom_failure("invalid_json")
@@ -616,12 +680,12 @@ def lambda_handler(event, context):
     token = _valid_bearer_token({"type": "BearerToken", "token": user.get("accessToken")}) if isinstance(user, dict) else None
     if not token:
         return _response(messages["link"], link_account=True)
-    for config in ("BASE_URL", "AGENT_ID", "JOBS_TABLE", "WORKER_FUNCTION_ARN", "SKILL_ID"):
+    for config in ("BASE_URL", "JOBS_TABLE", "WORKER_FUNCTION_ARN", "SKILL_ID"):
         if not os.environ.get(config):
             _log_custom_failure("missing_config", config=config)
             return _response(messages["failed"])
     try:
-        _ha_url("/api/conversation/process")
+        _ha_host()
     except ValueError:
         _log_custom_failure("invalid_base_url", config="BASE_URL")
         return _response(messages["failed"])

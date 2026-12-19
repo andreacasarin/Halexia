@@ -56,9 +56,7 @@ class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, {
             "BASE_URL": "https://ha.example",
-            "AGENT_ID": "conversation.test_agent",
             "HA_URL": "https://legacy.invalid",
-            "HA_AGENT_ID": "conversation.legacy",
             "HA_TOKEN": "legacy-token-must-not-be-used",
             "DEBUG": "1",
         })
@@ -85,7 +83,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(request.data), event)
         self.assertEqual(result, response_body)
 
-    def test_smart_home_does_not_require_custom_agent_id(self):
+    def test_smart_home_only_requires_base_url(self):
         event = smart_home_event()
         opener = unittest.mock.Mock()
         opener.open.return_value = FakeHTTPResponse(b'{"event":{}}')
@@ -241,11 +239,15 @@ class BridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             first = Path(temp_dir) / "first.zip"
             second = Path(temp_dir) / "second.zip"
-            package_builder._write_archive(first, package_builder.RUNTIME_FILES, prefix="alexa_bridge/")
-            package_builder._write_archive(second, package_builder.RUNTIME_FILES, prefix="alexa_bridge/")
+            package_builder._write_archive(first, package_builder._runtime_files())
+            package_builder._write_archive(second, package_builder._runtime_files())
             self.assertEqual(first.read_bytes(), second.read_bytes())
             with zipfile.ZipFile(first) as archive:
-                self.assertEqual(archive.namelist(), ["alexa_bridge/LICENSE", "alexa_bridge/lambda_function.py"])
+                self.assertIn("websocket/LICENSE", archive.namelist())
+                self.assertIn("websocket/__init__.py", archive.namelist())
+                for name in archive.namelist():
+                    if name not in ("alexa_bridge/LICENSE", "alexa_bridge/lambda_function.py", "websocket/LICENSE"):
+                        self.assertRegex(name, r"^websocket/\w+\.py$")
 
     def test_package_build_uses_its_own_folder_and_flat_source_entries(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -264,7 +266,9 @@ class BridgeTests(unittest.TestCase):
             runtime = copied / "dist" / "halexia.zip"
             source = copied / "dist" / "halexia-source.zip"
             with zipfile.ZipFile(runtime) as archive:
-                self.assertEqual(archive.namelist(), ["alexa_bridge/LICENSE", "alexa_bridge/lambda_function.py"])
+                archive.extractall(copied / "runtime")
+            subprocess.run([sys.executable, "-S", "-c", "import websocket, alexa_bridge.lambda_function"],
+                           cwd=copied / "runtime", check=True)
             with zipfile.ZipFile(source) as archive:
                 self.assertEqual(archive.namelist(), sorted(package_builder.SOURCE_FILES))
 
